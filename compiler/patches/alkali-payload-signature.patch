@@ -1,0 +1,83 @@
+--- a/lib/ep2/LowerLLVMPass.cpp
++++ b/lib/ep2/LowerLLVMPass.cpp
+@@ -28,6 +28,16 @@
+ namespace ep2 {
+
+ namespace {
++
++struct PayloadSignature {
++  llvm::StringLiteral source;
++  llvm::StringLiteral runtime;
++};
++constexpr PayloadSignature payloadSignatures[] = {
++    {"nfchain_payload_signature", "__rt_nfchain_payload_signature"},
++    {"nfchain_payload_signature_header", "__rt_nfchain_payload_signature_header"},
++    {"nfchain_payload_signature_body", "__rt_nfchain_payload_signature_body"},
++};
+
+ void copyAttributes(Operation *src, Operation *dst) {
+   for (auto &attr : src->getAttrs()) {
+@@ -802,6 +812,41 @@
+           casted, static_cast<unsigned>(align));
+     }
+     rewriter.eraseOp(emitOp);
++    return success();
++  }
++};
++
++// these packet-read intrinsics have an admitted runtime ABI. Leave other
++// EP2 calls illegal until their lowering and memory effects are defined
++struct PayloadSignaturePattern : public OpConversionPattern<ep2::CallOp> {
++  using OpConversionPattern::OpConversionPattern;
++
++  LogicalResult
++  matchAndRewrite(ep2::CallOp op, OpAdaptor adaptor,
++                  ConversionPatternRewriter &rewriter) const final {
++    StringRef runtime;
++    for (const auto &signature : payloadSignatures)
++      if (op.getCallee() == signature.source)
++        runtime = signature.runtime;
++    if (runtime.empty() ||
++        op.getInputs().size() != 1 ||
++        !isa<ep2::BufferType>(op.getInputs().front().getType()) ||
++        !op.getResult().getType().isInteger(32))
++      return failure();
++
++    auto module = op->getParentOfType<ModuleOp>();
++    auto functionType = LLVM::LLVMFunctionType::get(
++        rewriter.getI32Type(), {adaptor.getInputs().front().getType()});
++    auto declaration = module.lookupSymbol<LLVM::LLVMFuncOp>(runtime);
++    if (!declaration) {
++      OpBuilder::InsertionGuard guard(rewriter);
++      rewriter.setInsertionPointToStart(module.getBody());
++      declaration = rewriter.create<LLVM::LLVMFuncOp>(op.getLoc(), runtime, functionType);
++    } else if (declaration.getFunctionType() != functionType ||
++               !declaration.getBody().empty()) {
++      return rewriter.notifyMatchFailure(op, "runtime symbol differs from the payload signature ABI");
++    }
++    rewriter.replaceOpWithNewOp<LLVM::CallOp>(op, declaration, adaptor.getInputs());
+     return success();
+   }
+ };
+@@ -1255,6 +1300,13 @@
+ }
+
+ void LowerLLVMPass::runOnOperation() {
++  for (const auto &signature : payloadSignatures) {
++    if (getOperation().lookupSymbol(signature.source) ||
++        getOperation().lookupSymbol(signature.runtime)) {
++      getOperation().emitError("payload signature names are reserved for runtime intrinsics");
++      return signalPassFailure();
++    }
++  }
+   if (networkOrder.getValue()) {
+     bool invalid = false;
+     getOperation().walk([&](Operation *op) {
+@@ -1334,6 +1386,7 @@
+     patterns.add<InitOpToEventPattern, HandlerPattern>(typeConverter, &getContext());
+     patterns.add<ReturnOpCallPattern>(typeConverter, &getContext(), am);
+   } else if (generateMode == "raw") {
++    patterns.add<PayloadSignaturePattern>(typeConverter, &getContext());
+     patterns
+         .add<HandlerRawPattern, ReturnOpRawPattern>(
+             typeConverter, &getContext());

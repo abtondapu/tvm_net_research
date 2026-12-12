@@ -1,0 +1,290 @@
+diff --git a/include/ep2/passes/Mapping.h b/include/ep2/passes/Mapping.h
+--- a/include/ep2/passes/Mapping.h
++++ b/include/ep2/passes/Mapping.h
+@@ -2,8 +2,10 @@
+ #define EP2_MAPPING_H
+ 
+ #include "ep2/dialect/Dialect.h"
+ #include "ep2/Utilities.h"
++#include "llvm/ADT/STLFunctionalExtras.h"
++#include <random>
+ 
+ namespace mlir {
+ namespace ep2 {
+ 
+@@ -51,8 +53,12 @@
+ using SearchDirection = llvm::DenseMap<ep2::FuncOp, PolicyP>;
+ 
+ // A list of pipeline policies
+ std::pair<bool, SmallVector<ep2::FuncOp>> tableCut(ep2::FuncOp targetFunc);
++std::pair<bool, SmallVector<ep2::FuncOp>>
++tableCut(ep2::FuncOp targetFunc,
++         llvm::function_ref<bool(ArrayRef<ep2::FuncOp>)> admits,
++         std::mt19937 *seededRandom = nullptr);
+ bool isTableClean(ep2::FuncOp funcOp);
+ 
+ void kcutPolicy(Operation * moduleOp, int k, FuncOp targetFunc);
+ void bfsSearchPolicy(Operation * moduleOp);
+@@ -204,23 +210,28 @@
+ };
+ 
+ class BottleneckExplorer : public PipelineCutExplorer {
+   public:
+-    std::vector<HandlerPipeline> next(HandlerPipeline &pipeline, int bottleneckIndex) override {
+-        // first try table cut, if it is not working, try kcut
+-        auto [success, newFuncs] = tableCut(pipeline[bottleneckIndex]);
+-        if (success) {
+-            auto newPipeline = pipeline;
+-
+-            auto eraseIt = newPipeline.begin() + bottleneckIndex;
+-            auto insertIt = newPipeline.erase(eraseIt);
+-            newPipeline.insert(insertIt, newFuncs.begin(), newFuncs.end());
+-
+-            return {newPipeline};
+-        }
+-
+-        // TODO(zhiyuang): add fallback policies
+-        return {};
++    std::vector<HandlerPipeline> next(HandlerPipeline &pipeline,
++                                      int bottleneckIndex) override {
++        return next(pipeline, bottleneckIndex, [](HandlerPipeline &) { return true; });
++    }
++
++    std::vector<HandlerPipeline> next(
++        HandlerPipeline &pipeline, int bottleneckIndex,
++        llvm::function_ref<bool(HandlerPipeline &)> admits,
++        std::mt19937 *seededRandom = nullptr) {
++        std::vector<HandlerPipeline> proposals;
++        tableCut(pipeline[bottleneckIndex], [&](ArrayRef<ep2::FuncOp> replacements) {
++            auto proposal = pipeline;
++            auto oldStage = proposal.erase(proposal.begin() + bottleneckIndex);
++            proposal.insert(oldStage, replacements.begin(), replacements.end());
++            if (!admits(proposal))
++                return false;
++            proposals.push_back(std::move(proposal));
++            return true;
++        }, seededRandom);
++        return proposals;
+     }
+ };
+ 
+ void optimizationLoop(FuncOp funcOp, PipelineMapper &mapper, PipelineCutExplorer &explorer);
+diff --git a/lib/ep2/PipelineHandlerPass.cpp b/lib/ep2/PipelineHandlerPass.cpp
+--- a/lib/ep2/PipelineHandlerPass.cpp
++++ b/lib/ep2/PipelineHandlerPass.cpp
+@@ -19,9 +19,11 @@
+ #include <algorithm>
+ #include <fstream>
+ #include <bitset>
+ #include <string>
++#include <optional>
+ #include <random>
++#include <tuple>
+ #include <queue>
+ 
+ #include "llvm/ADT/DenseSet.h"
+ #include "llvm/Support/raw_ostream.h"
+@@ -221,9 +223,11 @@
+   std::vector<std::pair<std::pair<vertex_t, vertex_t>, long long>>
+       &falseEdges,
+   std::unordered_map<vertex_t, int> &v_weights,
+   std::vector<std::pair<vertex_t, vertex_t>> &pipelineConstraints,
+-  std::unordered_map<vertex_t, std::string>& vtxNames
++  std::unordered_map<vertex_t, std::string>& vtxNames,
++  const std::unordered_map<vertex_t, size_t> &ordinal,
++  std::mt19937 *seededRandom
+   ) {
+ 
+   typedef boost::adjacency_list_traits<boost::vecS, boost::vecS, boost::bidirectionalS> Traits;
+   typedef boost::adjacency_list<boost::vecS, boost::vecS, boost::bidirectionalS,
+@@ -253,10 +257,16 @@
+     std::vector<vertex_t> iterOrder;
+     for (const auto& ve : myAdjList) {
+       iterOrder.push_back(ve.first);
+     }
+-    std::random_device rd;
+-    std::mt19937 rand_gen(rd());
++    if (seededRandom)
++      std::sort(iterOrder.begin(), iterOrder.end(), [&](vertex_t a, vertex_t b) {
++        return ordinal.at(a) < ordinal.at(b);
++      });
++    std::optional<std::mt19937> localRandom;
++    if (!seededRandom)
++      localRandom.emplace(std::random_device{}());
++    auto &rand_gen = seededRandom ? *seededRandom : *localRandom;
+     std::shuffle(iterOrder.begin(), iterOrder.end(), rand_gen);
+     for (vertex_t v : iterOrder) {
+       vtxToVecIdx[v] = verts.size();
+       verts.push_back(boost::add_vertex(g));
+@@ -297,13 +307,23 @@
+ 
+         edgesToInsert.emplace_back(src, std::pair<vertex_t, long long>{dst, wt});
+       }
+     }
++    if (seededRandom)
++      std::sort(edgesToInsert.begin(), edgesToInsert.end(), [&](const auto &a, const auto &b) {
++        return std::make_pair(ordinal.at(a.first), ordinal.at(a.second.first)) <
++               std::make_pair(ordinal.at(b.first), ordinal.at(b.second.first));
++      });
+     std::shuffle(edgesToInsert.begin(), edgesToInsert.end(), rand_gen);
+     for (const auto& pr : edgesToInsert) {
+       addEdge(pr.first, pr.second.first, pr.second.second, true);
+     }
+ 
++    if (seededRandom)
++      std::sort(falseEdges.begin(), falseEdges.end(), [&](const auto &a, const auto &b) {
++        return std::make_tuple(ordinal.at(a.first.first), ordinal.at(a.first.second), a.second) <
++               std::make_tuple(ordinal.at(b.first.first), ordinal.at(b.first.second), b.second);
++      });
+     std::shuffle(falseEdges.begin(), falseEdges.end(), rand_gen);
+ 
+     for (const auto& edge : falseEdges) {
+       vertex_t s = edge.first.first;
+@@ -531,9 +551,10 @@
+   }
+   return MIN_CUT_SUCCESS;
+ }
+ 
+-bool pipelineHandler(ep2::FuncOp funcOp, PipelinePolicy* policy, PipelineResult* results) {
++static bool pipelineHandlerWithRandom(ep2::FuncOp funcOp, PipelinePolicy *policy,
++                                      PipelineResult *results, std::mt19937 *seededRandom) {
+   if (funcOp.isExtern() || funcOp->getAttr("type").cast<StringAttr>().getValue() != "handler") {
+     return false;
+   }
+ 
+@@ -720,15 +741,32 @@
+       }
+     }
+   }
+ 
++  // give vertices source IR ordinals before the seeded permutations
++  std::unordered_map<vertex_t, size_t> ordinal;
++  if (seededRandom) {
++    auto remember = [&](vertex_t v) { ordinal.try_emplace(v, ordinal.size()); };
++    for (size_t i = 0; i < sourceSinkCtr; ++i)
++      remember(reinterpret_cast<vertex_t>(i));
++    for (auto &block : region) {
++      for (Value argument : block.getArguments())
++        remember(valueToVertex(argument));
++      for (auto &op : block) {
++        remember(opToVertex(&op));
++        for (Value result : op.getResults())
++          remember(valueToVertex(result));
++      }
++    }
++  }
++
+   // trick is to run it several times.
+   int rc = 0;
+   std::unordered_set<vertex_t> sourceSet;
+   for (size_t i = 0; i<N_RAND_ITERS; ++i) {
+     sourceSet.clear();
+     rc = runBalancedMinCut(myAdjList, globalSource, globalSink, policy->tolerance, policy->sourceWeight, results->sourceWeight,
+-     sourceSet, falseEdges, vtxWeights, pipelineConstraints, vtxNames);
++     sourceSet, falseEdges, vtxWeights, pipelineConstraints, vtxNames, ordinal, seededRandom);
+     if (rc == MIN_CUT_SUCCESS) {
+       break;
+     }
+   } 
+@@ -736,9 +774,9 @@
+     results->err = errMsgs[rc];
+     return false;
+   }
+ 
+-  if (policy->dumpCuts) {
++  if (policy->dumpCuts && !seededRandom) {
+     std::unordered_map<vertex_t, std::string> ids;
+     std::unordered_map<std::string, size_t> idUniq;
+     std::ofstream fout("cut.dot");
+     fout << "digraph G {\n";
+@@ -810,8 +848,12 @@
+   });
+   return true;
+ }
+ 
++bool pipelineHandler(ep2::FuncOp funcOp, PipelinePolicy *policy, PipelineResult *results) {
++  return pipelineHandlerWithRandom(funcOp, policy, results, nullptr);
++}
++
+ struct NetronomeKCutPolicy : public PipelinePolicy {
+   int numCuts;
+   NetronomeKCutPolicy(int k, double tolerance = 0.1) : PipelinePolicy(1.0f / k, tolerance), numCuts(k) {}
+ 
+@@ -877,9 +919,10 @@
+     return std::make_pair(base + "source", base + "sink");
+   }
+ };
+ 
+-llvm::SmallVector<SearchDirection, 4> stepSearch(SearchDirection& sd) {
++llvm::SmallVector<SearchDirection, 4>
++stepSearch(SearchDirection &sd, std::mt19937 *seededRandom = nullptr) {
+   SmallVector<SmallVector<SearchPair>> functionResult;
+ 
+   PipelineResult results;
+   bool allDone = true;
+@@ -893,9 +936,9 @@
+     } else {
+       allDone = false;
+       // auto funcName = func.getSymName();
+       // llvm::errs() << "Not done with " << func.getSymName() << '\n';
+-      if (pipelineHandler(func, policy.get(), &results)) {
++      if (pipelineHandlerWithRandom(func, policy.get(), &results, seededRandom)) {
+         // llvm::errs() << "Min-cut suceeded for " << funcName << '\n';
+         auto [sourceOp, sinkOp] = functionSplitter(func, results.sinkOps, results.sinkValues);
+         auto [sourcePolicy, sinkPolicy] = policy->splitPolicy(results);
+         // TODO: rename functions?
+@@ -1031,8 +1074,15 @@
+   return keyUnique && key != nullptr;
+ }
+ 
+ std::pair<bool, SmallVector<ep2::FuncOp>> tableCut(ep2::FuncOp targetFunc) {
++  return tableCut(targetFunc, [](ArrayRef<ep2::FuncOp>) { return true; });
++}
++
++std::pair<bool, SmallVector<ep2::FuncOp>>
++tableCut(ep2::FuncOp targetFunc,
++         llvm::function_ref<bool(ArrayRef<ep2::FuncOp>)> admits,
++         std::mt19937 *seededRandom) {
+   // build searching sequence
+   SmallVector<std::pair<float, float>> cutParams;
+   for (int j = 5; j >= 0; j--) // first search tolerance
+     for (int i = 1; i <= j - 1; i++)
+@@ -1040,30 +1090,32 @@
+   // finally we try weak cuts
+   for (int i = 1; i <= 5; i++)
+     cutParams.push_back({i / 10.0f, i / 10.0f});
+   
+-  bool valid = false;
+-
+   for (auto [sourceWeight, tol] : cutParams) {
+     SearchDirection sd;
+     sd[targetFunc] =
+       std::make_shared<NetronomeKCutPolicy>(2, tol);
+     sd[targetFunc]->sourceWeight = sourceWeight;
+ 
+-    auto cuts = stepSearch(sd);
++    auto cuts = stepSearch(sd, seededRandom);
+     assert(cuts.size() == 1 && "tableCut: expect only one cut");
+     sd = cuts[0];
+ 
+-    for (auto &[func, policy] : sd) 
++    bool valid = false;
++    for (auto &[func, policy] : sd)
+       valid = valid || isTableClean(func);
+     llvm::errs() << "Finish table cut: tol=" << tol <<
+       " sourceWeight=" << sourceWeight <<
+       " Valid: " << valid << '\n';
+ 
+     if (valid) {
+       auto resultFuncs = llvm::map_to_vector(sd, [](auto &pair) { return pair.first; });
+-      return {true, resultFuncs};
+-    } else if (sd.size() > 1) { // we delete the new functions if ever created
++      if (admits(resultFuncs))
++        return {true, resultFuncs};
++      llvm::errs() << "Target rejected table cut; checking remaining cut parameters\n";
++    }
++    if (sd.size() > 1) { // discard only the temporary split handlers
+       for (auto &[func, policy] : sd)
+           func.erase();
+     }
+   }

@@ -1,0 +1,142 @@
+--- a/include/ep2/dialect/Passes.h
++++ b/include/ep2/dialect/Passes.h
+@@ -476,6 +476,10 @@
+       *this, "generate",
+       llvm::cl::desc("Modes for handling event generating: event, call, raw"),
+       llvm::cl::init("call")};
++  Option<bool> networkOrder {
++      *this, "network-order",
++      llvm::cl::desc("Serialize packet struct fields as network-order bytes (8/16/32-bit only)"),
++      llvm::cl::init(false)};
+   Option<bool> inlineHandler {
+       *this, "inline",
+       llvm::cl::desc("Call inline pass on handler"),
+--- a/lib/ep2/LowerLLVMPass.cpp
++++ b/lib/ep2/LowerLLVMPass.cpp
+@@ -250,8 +250,44 @@
+   }
+ };
+ 
++// explicit packet serialization, table values and event arguments stay native
++// decode to private handler storage so reading headers never modifies wire input
++void emitNetworkFields(OpBuilder &builder, Location loc, Value native,
++                       Value wire, bool decode) {
++  auto fields = native.getType().cast<LLVM::LLVMPointerType>()
++                    .getElementType().cast<LLVM::LLVMStructType>().getBody();
++  unsigned offset = 0;
++  for (auto [index, type] : llvm::enumerate(fields)) {
++    unsigned width = type.cast<IntegerType>().getWidth();
++    Value field = emitGEP(builder, type, native, index);
++    Value value = decode
++        ? builder.create<LLVM::ConstantOp>(loc, type, 0).getResult()
++        : builder.create<LLVM::LoadOp>(loc, type, field, 1).getResult();
++    for (unsigned byte = 0; byte < width / 8; ++byte) {
++      auto address = builder.create<LLVM::GEPOp>(
++          loc, getI8PtrType(builder), wire,
++          ArrayRef<LLVM::GEPArg>{static_cast<int32_t>(offset++)});
++      auto shift = builder.create<LLVM::ConstantOp>(
++          loc, type, width - 8 * (byte + 1));
++      if (decode) {
++        Value part = builder.create<LLVM::LoadOp>(loc, builder.getI8Type(), address, 1);
++        if (width > 8) part = builder.create<LLVM::ZExtOp>(loc, type, part);
++        part = builder.create<LLVM::ShlOp>(loc, part, shift);
++        value = builder.create<LLVM::OrOp>(loc, value, part);
++      } else {
++        Value part = builder.create<LLVM::LShrOp>(loc, value, shift);
++        if (width > 8) part = builder.create<LLVM::TruncOp>(loc, builder.getI8Type(), part);
++        builder.create<LLVM::StoreOp>(loc, part, address, 1);
++      }
++    }
++    if (decode) builder.create<LLVM::StoreOp>(loc, value, field, 1);
++  }
++}
++
+ struct ExtractOpNativePattern : public OpConversionPattern<ep2::ExtractOp> {
+-  using OpConversionPattern<ep2::ExtractOp>::OpConversionPattern;
++  bool networkOrder;
++  ExtractOpNativePattern(TypeConverter &converter, MLIRContext *context, bool networkOrder)
++      : OpConversionPattern<ep2::ExtractOp>(converter, context), networkOrder(networkOrder) {}
+ 
+   LogicalResult
+   matchAndRewrite(ep2::ExtractOp extractOp, OpAdaptor adaptor,
+@@ -279,13 +315,22 @@
+     rewriter.create<LLVM::StoreOp>(extractOp.getLoc(), newOffset, selfOffsetP);
+ 
+     // return result
+-    rewriter.replaceOpWithNewOp<LLVM::BitcastOp>(extractOp, retType, ptr);
++    if (networkOrder) {
++      auto one = rewriter.create<LLVM::ConstantOp>(extractOp.getLoc(), I32Type, 1);
++      auto native = rewriter.create<LLVM::AllocaOp>(extractOp.getLoc(), retType, one, 0);
++      emitNetworkFields(rewriter, extractOp.getLoc(), native, ptr, true);
++      rewriter.replaceOp(extractOp, native.getResult());
++    } else {
++      rewriter.replaceOpWithNewOp<LLVM::BitcastOp>(extractOp, retType, ptr);
++    }
+     return success();
+   }
+ };
+ 
+ struct EmitOpNativePattern : public OpConversionPattern<ep2::EmitOp> {
+-  using OpConversionPattern<ep2::EmitOp>::OpConversionPattern;
++  bool networkOrder;
++  EmitOpNativePattern(TypeConverter &converter, MLIRContext *context, bool networkOrder)
++      : OpConversionPattern<ep2::EmitOp>(converter, context), networkOrder(networkOrder) {}
+ 
+   LogicalResult
+   matchAndRewrite(ep2::EmitOp emitOp, OpAdaptor adaptor,
+@@ -308,8 +353,11 @@
+         emitOp.getLoc(), getI8PtrType(rewriter), selfDataP,
+         ArrayRef<LLVM::GEPArg>{rewriter.create<LLVM::LoadOp>(emitOp.getLoc(), I32Type, selfOffsetP).getResult()});
+     auto cpSrc = adaptor.getValue();
+-    rewriter.create<LLVM::MemcpyInlineOp>(
+-        emitOp.getLoc(), cpDst, cpSrc, rewriter.getI32IntegerAttr(size), false);
++    if (networkOrder)
++      emitNetworkFields(rewriter, emitOp.getLoc(), cpSrc, cpDst, false);
++    else
++      rewriter.create<LLVM::MemcpyInlineOp>(
++          emitOp.getLoc(), cpDst, cpSrc, rewriter.getI32IntegerAttr(size), false);
+     
+     // move offset
+     auto newOffset = rewriter.create<LLVM::AddOp>(
+@@ -1168,6 +1216,31 @@
+ }
+ 
+ void LowerLLVMPass::runOnOperation() {
++  if (networkOrder.getValue()) {
++    bool invalid = false;
++    getOperation().walk([&](Operation *op) {
++      Type wire;
++      if (auto extract = dyn_cast<ep2::ExtractOp>(op)) wire = extract.getType();
++      if (auto emit = dyn_cast<ep2::EmitOp>(op)) {
++        if (!isa<ep2::BufferType>(emit.getValue().getType()))
++          wire = emit.getValue().getType();
++      }
++      if (!wire) return;
++      auto structure = dyn_cast<ep2::StructType>(wire);
++      bool supported = structure && !structure.getIsEvent() &&
++                       !structure.getElementTypes().empty();
++      if (supported) for (Type field : structure.getElementTypes()) {
++        auto integer = dyn_cast<IntegerType>(field);
++        if (!integer || (integer.getWidth() != 8 && integer.getWidth() != 16 &&
++                         integer.getWidth() != 32)) supported = false;
++      }
++      if (!supported) {
++        op->emitError("network-order requires a flat non-event packet struct with only 8/16/32-bit integer fields");
++        invalid = true;
++      }
++    });
++    if (invalid) { signalPassFailure(); return; }
++  }
+   // install analysis
+   auto am = getAnalysisManager();
+   am.getAnalysis<AtomAnalysis>();
+@@ -1196,7 +1269,8 @@
+   patterns.add<ControllerPattern, TerminatePattern, StructAccessOpPattern,
+                StructUpdateOpPattern, CFCondBranchPattern, CFBranchPattern, ConstantPattern>(typeConverter, &getContext());
+   // TODO(zhiyuang): add a option to use runtime
+-  patterns.add<ExtractOpNativePattern, EmitOpNativePattern, EmitBufferNativePattern>(typeConverter, &getContext());
++  patterns.add<ExtractOpNativePattern, EmitOpNativePattern>(typeConverter, &getContext(), networkOrder.getValue());
++  patterns.add<EmitBufferNativePattern>(typeConverter, &getContext());
+   // patterns.add<EmitBufferPattern>(typeConverter, &getContext(), apiFunctions);
+ 
+   // patterns.add<ExtractOpNativePattern, EmitOpNativePattern, EmitBufferNativePattern>(typeConverter, &getContext());

@@ -1,0 +1,80 @@
+diff --git a/lib/ep2/LowerLLVMPass.cpp b/lib/ep2/LowerLLVMPass.cpp
+index df35cb2..e4511e1 100644
+--- a/lib/ep2/LowerLLVMPass.cpp
++++ b/lib/ep2/LowerLLVMPass.cpp
+@@ -19,6 +19,7 @@
+ #include "mlir/Conversion/Passes.h"
+ 
+ #include "llvm/ADT/SmallSet.h"
++#include "llvm/Support/MathExtras.h"
+ #include "llvm/Support/raw_ostream.h"
+ 
+ #include <string>
+@@ -114,6 +115,20 @@ LLVM::GEPOp emitGEP(OpBuilder &builder, Type ret, Value ptr, int index) {
+   return builder.create<LLVM::GEPOp>(ptr.getLoc(), resType, ptr, ArrayRef<LLVM::GEPArg>{0, index});
+ }
+ 
++// packet fields may use byte-array storage but still have scalar SSA values
++Value getStructFieldAddress(OpBuilder &builder, Type valueType, Value ptr,
++                            int index) {
++  Type fieldType = ptr.getType().cast<LLVM::LLVMPointerType>()
++                       .getElementType().cast<LLVM::LLVMStructType>()
++                       .getBody()[index];
++  if (isa<IntegerType>(valueType) && isa<LLVM::LLVMArrayType>(fieldType)) {
++    Value address = emitGEP(builder, fieldType, ptr, index);
++    return builder.create<LLVM::BitcastOp>(
++        ptr.getLoc(), LLVM::LLVMPointerType::get(valueType), address);
++  }
++  return emitGEP(builder, valueType, ptr, index);
++}
++
+ LLVM::BitcastOp castToVoid(OpBuilder &builder, Value val) {
+   auto voidPtr = builder.getType<LLVM::LLVMPointerType>();
+   return builder.create<LLVM::BitcastOp>(val.getLoc(), voidPtr, val);
+@@ -149,8 +164,8 @@ struct StructAccessOpPattern : public OpConversionPattern<ep2::StructAccessOp> {
+   matchAndRewrite(ep2::StructAccessOp structAccessOp, OpAdaptor adaptor,
+                   ConversionPatternRewriter &rewriter) const final {
+     auto resType = getTypeConverter()->convertType(structAccessOp.getType());
+-    auto gepOp = emitGEP(rewriter, resType, adaptor.getInput(),
+-                         static_cast<int>(structAccessOp.getIndex()));
++    Value gepOp = getStructFieldAddress(rewriter, resType, adaptor.getInput(),
++                                        structAccessOp.getIndex());
+     // The struct in EP2 is *never* nested. It is always a flat struct
+     if (isStructPointer(gepOp.getType()))
+       rewriter.replaceOp(structAccessOp, gepOp);
+@@ -173,8 +188,8 @@ struct StructUpdateOpPattern : public OpConversionPattern<ep2::StructUpdateOp> {
+                   ConversionPatternRewriter &rewriter) const final {
+ 
+     auto resType = adaptor.getNewValue().getType();
+-    auto gepOp = emitGEP(rewriter, resType, adaptor.getInput(),
+-                         static_cast<int>(updateOp.getIndex()));
++    Value gepOp = getStructFieldAddress(rewriter, resType, adaptor.getInput(),
++                                        updateOp.getIndex());
+ 
+     emitStore(rewriter, adaptor.getNewValue(), gepOp);
+     rewriter.replaceOp(updateOp, ValueRange{adaptor.getInput()});
+@@ -1033,11 +1048,20 @@ void populateTypeConversion(TypeConverter &typeConverter, OpBuilder &builder) {
+     return mlir::IntegerType::get(type.getContext(), 32);
+   });
+   typeConverter.addConversion([&](ep2::StructType type) {
++    auto fields = convertTypes(builder, typeConverter, type.getElementTypes());
++    if (!type.getIsEvent()) {
++      // LLVM advances even packed members by their allocation size. Give a
++      // non-power-of-two byte width its exact wire size, e.g. six for i48
++      for (Type &field : fields) {
++        auto integer = dyn_cast<IntegerType>(field);
++        if (integer && integer.getWidth() % 8 == 0 &&
++            !llvm::isPowerOf2_32(integer.getWidth()))
++          field = LLVM::LLVMArrayType::get(builder.getI8Type(),
++                                           integer.getWidth() / 8);
++      }
++    }
+     auto structType = LLVM::LLVMStructType::getLiteral(
+-      builder.getContext(),
+-      convertTypes(builder, typeConverter, type.getElementTypes()),
+-      !type.getIsEvent() // All normal structs are packed
+-    );
++        builder.getContext(), fields, !type.getIsEvent());
+     return LLVM::LLVMPointerType::get(structType);
+   });
+   // wildcard conversion to make system work. remove this later!

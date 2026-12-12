@@ -1,0 +1,51 @@
+event FRAGMENT {
+    context ctx;
+    buf reply;
+    bits<32> message;
+    bits<32> sequence;
+    bits<32> length;
+    bits<32> total;
+}
+extern event NET_SEND {context ctx; buf reply;}
+extern handler NET_SEND:net_send(context ctx, buf reply) {}
+
+struct assembly_t {
+    bits<32> total;
+    bits<32> received;
+    bits<32> next;
+}
+struct decision_t {
+    bits<32> offset;
+    bits<32> status;
+}
+global table <bits<32>, assembly_t, 32768> messages;
+
+handler FRAGMENT:admit(context ctx, buf reply, bits<32> message, bits<32> sequence,
+                       bits<32> length, bits<32> total) {
+    assembly_t current;
+    decision_t decision;
+    decision.offset = 0;
+    decision.status = 0;
+    if (message < 32768) {
+        current = messages.lookup(message);
+        if (sequence == current.next) {
+            if (total <= 65536) {
+                if (length > 0) {
+                    if (total >= current.received + length) {
+                        if (current.total == 0) { current.total = total; }
+                        if (current.total == total) {
+                            decision.offset = current.received;
+                            current.received = current.received + length;
+                            current.next = current.next + 1;
+                            decision.status = 1;
+                            if (current.received == total) { decision.status = 2; }
+                            messages.update(message, current);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    reply.emit(decision);
+    generate NET_SEND:net_send{ctx, reply};
+}

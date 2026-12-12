@@ -1,0 +1,131 @@
+# shortest-queue steering with disjoint service ticket intervals
+# requests outside their service interval return queue zero
+event REQUEST {context ctx; buf response; bits<32> service; bits<32> ticket;}
+event COMPLETION {context ctx; buf response; bits<32> service; bits<32> ticket; bits<32> queue;}
+extern event NET_SEND {context ctx; buf packet;}
+extern handler NET_SEND:net_send(context ctx, buf packet) {}
+
+struct decision_t {
+    bits<32> service;
+    bits<32> ticket;
+    bits<32> queue;
+}
+
+struct depths_t {
+    bits<32> q1;
+    bits<32> q2;
+    bits<32> q3;
+    bits<32> q4;
+}
+struct ticket_t {
+    # 0 is unused, 1 is outstanding, 2 is completed
+    bits<32> phase;
+    bits<32> queue;
+    bits<32> service;
+}
+
+global table <bits<32>, depths_t, 16> queue_depths;
+global table <bits<32>, ticket_t, 2097152> tickets;
+
+struct ticket_domain_t {
+    bits<32> first;
+    bits<32> last;
+}
+
+# the adapter initializes disjoint, immutable ticket intervals
+global table <bits<32>, ticket_domain_t, 16> ticket_domains;
+
+# queue zero means the input was rejected. Tickets are single-use within a reset
+handler REQUEST:dispatch(context ctx, buf response, bits<32> service, bits<32> ticket) {
+    bits<32> chosen;
+    bits<32> left_depth;
+    bits<32> right_depth;
+    bits<32> left_queue;
+    bits<32> right_queue;
+    ticket_t entry;
+    depths_t depths;
+    ticket_domain_t domain;
+    chosen = 0;
+    if (service < 16) {
+        domain = ticket_domains.lookup(service);
+        if (ticket >= domain.first) {
+            if (ticket < domain.last) {
+                entry = tickets.lookup(ticket);
+                if (entry.phase == 0) {
+                    depths = queue_depths.lookup(service);
+                    if (depths.q1 <= depths.q2) {
+                        left_depth = depths.q1;
+                        left_queue = 1;
+                    } else {
+                        left_depth = depths.q2;
+                        left_queue = 2;
+                    }
+                    if (depths.q3 <= depths.q4) {
+                        right_depth = depths.q3;
+                        right_queue = 3;
+                    } else {
+                        right_depth = depths.q4;
+                        right_queue = 4;
+                    }
+                    if (left_depth <= right_depth) {
+                        chosen = left_queue;
+                    } else {
+                        chosen = right_queue;
+                    }
+                    if (chosen == 1) { depths.q1 = depths.q1 + 1; }
+                    if (chosen == 2) { depths.q2 = depths.q2 + 1; }
+                    if (chosen == 3) { depths.q3 = depths.q3 + 1; }
+                    if (chosen == 4) { depths.q4 = depths.q4 + 1; }
+                    entry.phase = 1;
+                    entry.queue = chosen;
+                    entry.service = service;
+                    queue_depths.update(service, depths);
+                    tickets.update(ticket, entry);
+                }
+            }
+        }
+    }
+    decision_t decision;
+    decision.service = service;
+    decision.ticket = ticket;
+    decision.queue = chosen;
+    response.emit(decision);
+    generate NET_SEND:net_send{ctx, response};
+}
+
+handler COMPLETION:complete(context ctx, buf response, bits<32> service, bits<32> ticket, bits<32> queue) {
+    bits<32> accepted;
+    ticket_t entry;
+    depths_t depths;
+    ticket_domain_t domain;
+    accepted = 0;
+    if (service < 16) {
+        domain = ticket_domains.lookup(service);
+        if (ticket >= domain.first) {
+            if (ticket < domain.last) {
+                entry = tickets.lookup(ticket);
+                if (entry.phase == 1) {
+                    if (entry.service == service) {
+                        if (entry.queue == queue) {
+                            depths = queue_depths.lookup(service);
+                            if (queue == 1) { depths.q1 = depths.q1 - 1; }
+                            if (queue == 2) { depths.q2 = depths.q2 - 1; }
+                            if (queue == 3) { depths.q3 = depths.q3 - 1; }
+                            if (queue == 4) { depths.q4 = depths.q4 - 1; }
+                            entry.phase = 2;
+                            queue_depths.update(service, depths);
+                            tickets.update(ticket, entry);
+                            accepted = queue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    decision_t decision;
+    decision.service = service;
+    decision.ticket = ticket;
+    decision.queue = accepted;
+    response.emit(decision);
+    generate NET_SEND:net_send{ctx, response};
+}

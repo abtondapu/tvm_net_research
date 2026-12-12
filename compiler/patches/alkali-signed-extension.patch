@@ -1,0 +1,36 @@
+diff --git a/lib/ep2/Passes/Conversion/LiftLLVMPass.cpp b/lib/ep2/Passes/Conversion/LiftLLVMPass.cpp
+--- a/lib/ep2/Passes/Conversion/LiftLLVMPass.cpp
++++ b/lib/ep2/Passes/Conversion/LiftLLVMPass.cpp
+@@ -593,15 +593,6 @@
+   }
+ };
+ 
+-class SExtConversion : public OpConversionPattern<LLVM::SExtOp> {
+-  using OpConversionPattern::OpConversionPattern;
+-  LogicalResult matchAndRewrite(LLVM::SExtOp op, OpAdaptor adaptor,
+-                                ConversionPatternRewriter &rewriter) const final {
+-    rewriter.replaceOpWithNewOp<ep2::BitCastOp>(op, op.getResult().getType(), adaptor.getArg());
+-    return success();
+-  }
+-};
+-
+ class TruncConversion : public OpConversionPattern<LLVM::TruncOp> {
+   using OpConversionPattern::OpConversionPattern;
+   LogicalResult matchAndRewrite(LLVM::TruncOp op, OpAdaptor adaptor,
+@@ -623,12 +614,13 @@
+   ConversionTarget target(*builder.getContext());
+   target.addLegalDialect<ep2::EP2Dialect>();
+   target.addIllegalOp<LLVM::AddressOfOp, LLVM::GlobalOp, LLVM::InsertValueOp, LLVM::ConstantOp>();
+-  // arth
+-  target.addIllegalOp<LLVM::AddOp, LLVM::SExtOp, LLVM::TruncOp>();
++  // preserve LLVM sign extension, as with LLVM zero extension, ep2.bitcast
++  // widens integers with zero extension and cannot represent signed promotion
++  target.addIllegalOp<LLVM::AddOp, LLVM::TruncOp>();
+   
+   mlir::RewritePatternSet patterns(builder.getContext());
+   patterns.add<ConstantConversion, AddressOfConversion, InsertValueConversion,
+                GloablOpConversion>(typeConverter, builder.getContext());
+-  patterns.add<AddConversion, SubConversion, SExtConversion, TruncConversion>(typeConverter, builder.getContext());
++  patterns.add<AddConversion, SubConversion, TruncConversion>(typeConverter, builder.getContext());
+ 
+   FrozenRewritePatternSet patternSet(std::move(patterns));

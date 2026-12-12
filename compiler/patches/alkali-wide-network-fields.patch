@@ -1,0 +1,65 @@
+--- a/include/ep2/dialect/Passes.h
++++ b/include/ep2/dialect/Passes.h
+@@ -478,7 +478,7 @@
+       llvm::cl::init("call")};
+   Option<bool> networkOrder {
+       *this, "network-order",
+-      llvm::cl::desc("Serialize packet struct fields as network-order bytes (8/16/32-bit only)"),
++      llvm::cl::desc("Serialize packet struct fields as network-order bytes (8/16/32/48/64-bit only)"),
+       llvm::cl::init(false)};
+   Option<bool> inlineHandler {
+       *this, "inline",
+--- a/lib/ep2/LowerLLVMPass.cpp
++++ b/lib/ep2/LowerLLVMPass.cpp
+@@ -268,13 +268,13 @@
+ // explicit packet serialization, table values and event arguments stay native
+ // decode to private handler storage so reading headers never modifies wire input
+ void emitNetworkFields(OpBuilder &builder, Location loc, Value native,
+-                       Value wire, bool decode) {
+-  auto fields = native.getType().cast<LLVM::LLVMPointerType>()
+-                    .getElementType().cast<LLVM::LLVMStructType>().getBody();
++                       Value wire, ArrayRef<Type> fields, bool decode) {
++  // logical widths stay integer types even when native storage uses byte arrays
++  // for packed fields such as i48. Address them through the wire-layout helper
+   unsigned offset = 0;
+   for (auto [index, type] : llvm::enumerate(fields)) {
+     unsigned width = type.cast<IntegerType>().getWidth();
+-    Value field = emitGEP(builder, type, native, index);
++    Value field = getStructFieldAddress(builder, type, native, index);
+     Value value = decode
+         ? builder.create<LLVM::ConstantOp>(loc, type, 0).getResult()
+         : builder.create<LLVM::LoadOp>(loc, type, field, 1).getResult();
+@@ -333,7 +333,8 @@
+     if (networkOrder) {
+       auto one = rewriter.create<LLVM::ConstantOp>(extractOp.getLoc(), I32Type, 1);
+       auto native = rewriter.create<LLVM::AllocaOp>(extractOp.getLoc(), retType, one, 0);
+-      emitNetworkFields(rewriter, extractOp.getLoc(), native, ptr, true);
++      emitNetworkFields(rewriter, extractOp.getLoc(), native, ptr,
++                        extractOp.getType().cast<ep2::StructType>().getElementTypes(), true);
+       rewriter.replaceOp(extractOp, native.getResult());
+     } else {
+       rewriter.replaceOpWithNewOp<LLVM::BitcastOp>(extractOp, retType, ptr);
+@@ -369,7 +370,8 @@
+         ArrayRef<LLVM::GEPArg>{rewriter.create<LLVM::LoadOp>(emitOp.getLoc(), I32Type, selfOffsetP).getResult()});
+     auto cpSrc = adaptor.getValue();
+     if (networkOrder)
+-      emitNetworkFields(rewriter, emitOp.getLoc(), cpSrc, cpDst, false);
++      emitNetworkFields(rewriter, emitOp.getLoc(), cpSrc, cpDst,
++                        emitOp.getValue().getType().cast<ep2::StructType>().getElementTypes(), false);
+     else
+       rewriter.create<LLVM::MemcpyInlineOp>(
+           emitOp.getLoc(), cpDst, cpSrc, rewriter.getI32IntegerAttr(size), false);
+@@ -1256,10 +1258,11 @@
+       if (supported) for (Type field : structure.getElementTypes()) {
+         auto integer = dyn_cast<IntegerType>(field);
+         if (!integer || (integer.getWidth() != 8 && integer.getWidth() != 16 &&
+-                         integer.getWidth() != 32)) supported = false;
++                         integer.getWidth() != 32 && integer.getWidth() != 48 &&
++                         integer.getWidth() != 64)) supported = false;
+       }
+       if (!supported) {
+-        op->emitError("network-order requires a flat non-event packet struct with only 8/16/32-bit integer fields");
++        op->emitError("network-order requires a flat non-event packet struct with only 8/16/32/48/64-bit integer fields");
+         invalid = true;
+       }
+     });

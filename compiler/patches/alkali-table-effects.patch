@@ -1,0 +1,15 @@
+diff --git a/include/ep2/dialect/EP2Ops.td b/include/ep2/dialect/EP2Ops.td
+--- a/include/ep2/dialect/EP2Ops.td
++++ b/include/ep2/dialect/EP2Ops.td
+@@ -626,7 +626,10 @@
+ // LookupOp
+ //===----------------------------------------------------------------------===//
+ 
+-def LookupOp : EP2_Op<"lookup", [Pure]> {
++// a table lookup observes mutable state. Until its read/alias contract is
++// explicit, keep unknown effects so CSE cannot reuse a read across an update
++// and transformations cannot speculate it as a pure computation
++def LookupOp : EP2_Op<"lookup"> {
+   let summary = "lookup op for table";
+   let description = [{
+     Lookup from a table using key, return the value.

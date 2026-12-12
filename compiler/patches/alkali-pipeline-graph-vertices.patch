@@ -1,0 +1,28 @@
+diff --git a/lib/ep2/PipelineHandlerPass.cpp b/lib/ep2/PipelineHandlerPass.cpp
+--- a/lib/ep2/PipelineHandlerPass.cpp
++++ b/lib/ep2/PipelineHandlerPass.cpp
+@@ -577,3 +577,6 @@ bool pipelineHandler(ep2::FuncOp funcOp, PipelinePolicy* policy, PipelineResult* r
+     vertexToValue[valueToVertex(v)] = v;
++    // keep the source edge closed even when this argument has no uses
++    myAdjList.try_emplace(valueToVertex(v));
++
+     myAdjList[globalSource][valueToVertex(v)] = (long long) weight;
+   }
+@@ -590,3 +593,4 @@ bool pipelineHandler(ep2::FuncOp funcOp, PipelinePolicy* policy, PipelineResult* r
+         vertexToValue[valueToVertex(v)] = v;
++        myAdjList.try_emplace(valueToVertex(v));
+         myAdjList[opToVertex(term)][valueToVertex(v)] = INF_WT;
+       }
+@@ -600,5 +600,12 @@ bool pipelineHandler(ep2::FuncOp funcOp, PipelinePolicy* policy, PipelineResult* r
+     for (mlir::Operation& opr : blk.getOperations()) {
+       mlir::Operation* op = &opr;
++      // an operation can survive DCE for its effects even when all its SSA
++      // results are unused (for example, extract advances a buffer cursor)
++      // operand dependencies below still point to that operation, so create
++      // its vertex independently of the result-to-value edges
++      vertexToOp[opToVertex(op)] = op;
++      myAdjList.try_emplace(opToVertex(op));
++
+       // handle stateful operations
+       if (isa<ep2::LookupOp>(op) || isa<ep2::UpdateOp>(op)) {
+         mlir::Value table = isa<ep2::LookupOp>(op) ? cast<ep2::LookupOp>(op).getTable() : cast<ep2::UpdateOp>(op).getTable();

@@ -1,0 +1,66 @@
+diff --git a/include/ep2/dialect/EP2Ops.td b/include/ep2/dialect/EP2Ops.td
+--- a/include/ep2/dialect/EP2Ops.td
++++ b/include/ep2/dialect/EP2Ops.td
+@@ -122,7 +122,7 @@
+     "Struct type for EP2"
+   }];
+ 
+-  let parameters = (ins AttrParameter<"bool", "isEvent">:$isEvent, ArrayRefParameter<"::mlir::Type", "member types">:$elementTypes, StringRefParameter<>:$name);
++  let parameters = (ins AttrParameter<"bool", "isEvent">:$isEvent, OptionalArrayRefParameter<"::mlir::Type", "member types">:$elementTypes, StringRefParameter<>:$name);
+ 
+   let assemblyFormat = "`<` $name `:` struct($isEvent, $elementTypes)`>`";
+   let extraClassDeclaration = [{
+diff --git a/lib/ep2/LowerLLVMPass.cpp b/lib/ep2/LowerLLVMPass.cpp
+--- a/lib/ep2/LowerLLVMPass.cpp
++++ b/lib/ep2/LowerLLVMPass.cpp
+@@ -96,7 +96,7 @@
+                                       ArrayRef<Type> ep2Types){
+   // TODO(zhiyuang): for now we remove all atom types
+   auto filtered = llvm::to_vector(ep2Types);
+-  if (filtered[0].isa<ep2::AtomType>())
++  if (!filtered.empty() && filtered.front().isa<ep2::AtomType>())
+     filtered.erase(filtered.begin());
+ 
+   auto types = llvm::map_to_vector(
+@@ -564,12 +564,25 @@
+     if (initOp.getNumOperands() > 0 && initOp.getOperand(0).getType().isa<ep2::AtomType>())
+       mapped.erase(mapped.begin());
+ 
++    // raw events are call tokens consumed by ReturnOpRawPattern. With no
++    // payload there is no first argument to use as the discarded token
++    if (mapped.empty() &&
++        (!initOp.getResult().hasOneUse() ||
++         !isa<ep2::ReturnOp>(*initOp.getResult().getUsers().begin())))
++      return rewriter.notifyMatchFailure(initOp,
++          "empty raw event requires exactly one return use");
++
+     HandlerDependencyAnalysis::HandlerFullName next{initOp};
+     auto types = llvm::map_to_vector(mapped, [](Value v) { return v.getType(); });
+     auto callee = getCallee(initOp, next.mangle(), types);
+ 
+     rewriter.create<LLVM::CallOp>(initOp.getLoc(), TypeRange{}, callee, mapped);
+-    rewriter.replaceOp(initOp, mapped[0]);
++    if (mapped.empty()) {
++      auto token = rewriter.create<LLVM::UndefOp>(
++          initOp.getLoc(), getTypeConverter()->convertType(initOp.getType()));
++      rewriter.replaceOp(initOp, token.getResult());
++    } else
++      rewriter.replaceOp(initOp, mapped[0]);
+ 
+     return success();
+   }
+diff --git a/lib/ep2/HandlerDependencyAnalysis.cpp b/lib/ep2/HandlerDependencyAnalysis.cpp
+--- a/lib/ep2/HandlerDependencyAnalysis.cpp
++++ b/lib/ep2/HandlerDependencyAnalysis.cpp
+@@ -96,7 +96,10 @@
+   assert(eventType && eventType.getIsEvent() && "init op must be an event");
+ 
+   fullname->event = eventType.getName();
+-  if (initOp->getOperand(0).getDefiningOp())
++  // routing metadata is optional, the first payload need not be an atom
++  if (initOp.getNumOperands() > 0 &&
++      isa<AtomType>(initOp.getOperand(0).getType()) &&
++      initOp.getOperand(0).getDefiningOp())
+     if (auto constantOp =
+             dyn_cast<ConstantOp>(initOp->getOperand(0).getDefiningOp()))
+       fullname->atom = constantOp.getValue().cast<StringAttr>().getValue();
